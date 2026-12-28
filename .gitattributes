@@ -1,0 +1,9 @@
+# Единые переводы строк LF для текстовых файлов (важно для CI на Linux и скриптов)
+* text=auto eol=lf
+
+# Бинарные файлы — без каких-либо преобразований
+*.mp3 binary
+*.woff2 binary
+*.png binary
+*.jpg binary
+*.ico binary
