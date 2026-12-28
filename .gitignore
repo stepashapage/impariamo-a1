@@ -1,0 +1,11 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+
+# Vercel CLI / local tooling
+.vercel
+node_modules/
+__pycache__/
+*.pyc

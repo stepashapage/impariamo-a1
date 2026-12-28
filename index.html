@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Impariamo! — Итальянский A1 с нуля</title>
+  <meta name="description" content="Интерактивный курс итальянского языка для начинающих: 12 уроков, упражнения, тесты и 365 карточек слов с картинками, мнемониками и озвучкой.">
+  <meta name="theme-color" content="#f4eee2">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar" aria-label="Навигация по курсу">
+    <a class="brand" href="#/home">
+      <span class="brand-mark"><span>i</span></span>
+      <span>
+        <span class="brand-name">Impariamo!</span>
+        <span class="brand-sub">Italiano · Livello A1</span>
+      </span>
+    </a>
+
+    <div>
+      <div class="side-label">Курс</div>
+      <nav class="side-nav" aria-label="Основные разделы">
+        <a class="side-link" href="#/home" data-nav="home">
+          <svg viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10v16H5.5A1.5 1.5 0 0 1 4 18.5v-13Z"/><path d="M10 4h8.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H10"/></svg>
+          Программа
+        </a>
+        <a class="side-link" href="#/cards" data-nav="cards">
+          <svg viewBox="0 0 24 24"><rect x="4" y="6" width="13" height="15" rx="2.5"/><path d="M8 3.5h9.5A2.5 2.5 0 0 1 20 6v10.5"/></svg>
+          Карточки
+          <span class="side-count" id="sideCardsCount" hidden>0</span>
+        </a>
+        <a class="side-link" href="#/final" data-nav="final">
+          <svg viewBox="0 0 24 24"><path d="M7 4h10v5a5 5 0 0 1-10 0V4Z"/><path d="M7 6H4.5v1.5A3 3 0 0 0 7.5 10.5M17 6h2.5v1.5a3 3 0 0 1-3 3"/><path d="M12 14v3M8.5 20h7M9.5 17h5v3h-5z"/></svg>
+          Итоговый тест A1
+        </a>
+        <a class="side-link" href="#/profile" data-nav="profile">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/></svg>
+          Профиль и прогресс
+        </a>
+        <a class="side-link" href="#/account" data-nav="account">
+          <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M4 10h16M8 15h4"/></svg>
+          Аккаунт
+          <span class="side-count">скоро</span>
+        </a>
+      </nav>
+    </div>
+
+    <div>
+      <div class="side-label">12 уроков</div>
+      <div class="lesson-list" id="lessonNav"></div>
+    </div>
+
+    <div class="side-foot">
+      <div class="side-foot-row"><span>Пройдено уроков</span><strong id="sideProgressText">0 / 12</strong></div>
+      <div class="bar"><i id="sideProgressBar" style="width:0%"></i></div>
+      <button class="reset" id="resetProgressBtn" type="button" style="background:none;border:0;border-bottom:1px dashed #c9bca8;padding:0;cursor:pointer">Сбросить весь прогресс</button>
+    </div>
+  </aside>
+
+  <div class="backdrop" id="backdrop"></div>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="burger" id="burgerBtn" type="button" aria-label="Открыть меню" aria-expanded="false"><i></i><i></i><i></i></button>
+        <div class="crumb">Impariamo! <i>/</i> <b id="crumbCurrent">Программа курса</b></div>
+      </div>
+      <div class="top-actions">
+        <div class="font-toggle" role="group" aria-label="Размер текста">
+          <button type="button" class="a-sm active" data-font="sm" aria-pressed="true" title="Обычный размер текста">A</button>
+          <button type="button" class="a-lg" data-font="lg" aria-pressed="false" title="Крупный размер текста">A+</button>
+        </div>
+        <a class="top-chip" href="#/profile" id="topStreak" title="Серия занятий">
+          <svg class="flame" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12.4 2.6c.7 3-1.6 4.6-2.7 6.5-1 1.7-.8 3.2.2 4.3-.1-1.7.8-2.9 2-3.9.2 2.1 1.6 3.2 2.6 4.6 1 1.4 1.2 3 .4 4.5 2.1-1.1 3.6-3.3 3.6-5.9 0-4.3-3.3-6.8-6.1-10.1Z" fill="#E57A32"/><path d="M11.9 21.4c2.8 0 5-2 5-4.8 0-1.9-1-3.3-2.5-4.5-.3 1.6-1.4 2.5-2.6 3.2-.1-1.3-.7-2.4-1.6-3.3-1.5 1.5-2.6 3.1-2.6 5 0 2.6 1.9 4.4 4.3 4.4Z" fill="#F3B545"/></svg>
+          <span class="txt" id="topStreakText">Серия: 0</span>
+        </a>
+        <a class="top-avatar" href="#/profile" aria-label="Профиль и прогресс">Я</a>
+      </div>
+    </header>
+
+    <main class="content" id="view" tabindex="-1"></main>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<template id="heroTpl">
+  <div class="hero-stage reveal">
+    <div class="hero-stamp">A1<small>livello</small></div>
+    <div class="hero-arch" aria-hidden="true">
+      <svg viewBox="0 0 400 480" role="img" aria-label="Итальянский приморский городок в арочном окне">
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fbe9d7"/>
+            <stop offset=".58" stop-color="#f7d2b2"/>
+            <stop offset="1" stop-color="#f1bd98"/>
+          </linearGradient>
+          <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#6bafb0"/>
+            <stop offset="1" stop-color="#3e8588"/>
+          </linearGradient>
+          <linearGradient id="hill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#3e7d5e"/>
+            <stop offset="1" stop-color="#245a43"/>
+          </linearGradient>
+          <clipPath id="archClip"><rect width="400" height="480"/></clipPath>
+        </defs>
+        <g clip-path="url(#archClip)">
+          <rect width="400" height="480" fill="url(#sky)"/>
+          <circle cx="278" cy="128" r="74" fill="#f2bf5d" opacity=".28"/>
+          <circle cx="278" cy="128" r="54" fill="#f0b544"/>
+          <path d="M64 137c9-7 17-7 25 0M92 124c6-5 12-5 18 0M320 92c7-5 13-5 19 0" fill="none" stroke="#365c4e" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M0 300c58-20 104-16 152 6 36 16 78 18 126 6 44-11 84-8 122 8v160H0Z" fill="#8eb9a4" opacity=".65"/>
+          <rect x="0" y="318" width="400" height="162" fill="url(#sea)"/>
+          <path d="M0 322c36-8 66-8 102 0s66 8 102 0 66-8 102 0 58 8 94 0" fill="none" stroke="#f7f1e3" stroke-width="3" opacity=".7" stroke-linecap="round"/>
+          <path d="M22 354c26-6 48-6 74 0M228 366c24-6 44-6 68 0M92 388c20-5 38-5 58 0M286 400c18-4 34-4 52 0" fill="none" stroke="#d9eeee" stroke-width="2.2" opacity=".55" stroke-linecap="round"/>
+          <g transform="translate(76 296)">
+            <path d="M0 30 46 30 38 40 8 40Z" fill="#fff6e8"/>
+            <path d="M23 6 23 30 42 30Z" fill="#f7efe2"/>
+            <path d="M20 10 20 30 6 30Z" fill="#e9b24a"/>
+            <path d="M23 4v-8" stroke="#2b4439" stroke-width="2" stroke-linecap="round"/>
+          </g>
+          <path d="M154 480V330c0-48 28-76 70-92 50-19 106-8 176 20v222Z" fill="url(#hill)"/>
+          <path d="M154 480V372c36-30 80-42 128-34 40 7 78 26 118 58v84Z" fill="#2a634a"/>
+          <g>
+            <rect x="214" y="262" width="66" height="60" fill="#f7e4c4"/>
+            <path d="M204 264h86l-12-24h-62Z" fill="#cf5c3a"/>
+            <rect x="229" y="278" width="14" height="19" fill="#2f6f57"/>
+            <rect x="254" y="278" width="14" height="19" fill="#2f6f57"/>
+            <path d="M229 287h14M254 287h14M236 278v19M261 278v19" stroke="#f7e4c4" stroke-width="1.5"/>
+            <rect x="241" y="303" width="13" height="19" fill="#b97843"/>
+          </g>
+          <g>
+            <rect x="286" y="238" width="78" height="74" fill="#f5c98d"/>
+            <path d="M276 240h98l-14-26h-70Z" fill="#b9472d"/>
+            <rect x="298" y="254" width="16" height="22" fill="#2f6f57"/>
+            <rect x="332" y="254" width="16" height="22" fill="#2f6f57"/>
+            <path d="M298 265h16M332 265h16M306 254v22M340 254v22" stroke="#f5c98d" stroke-width="1.6"/>
+            <rect x="315" y="286" width="16" height="26" fill="#8e5b38"/>
+          </g>
+          <g>
+            <rect x="264" y="326" width="74" height="60" fill="#f3d5bd"/>
+            <path d="M255 328h92l-13-22h-66Z" fill="#d06a44"/>
+            <rect x="279" y="342" width="15" height="21" fill="#2f6f57"/>
+            <rect x="308" y="342" width="15" height="21" fill="#2f6f57"/>
+            <path d="M279 352h15M308 352h15M286.5 342v21M315.5 342v21" stroke="#f3d5bd" stroke-width="1.5"/>
+            <rect x="294" y="369" width="14" height="17" fill="#7d5235"/>
+          </g>
+          <g fill="#1a4534">
+            <path d="M188 354c-8-16-7-42 4-62 10 20 11 46 3 62Z"/>
+            <path d="M203 364c-6-12-5-31 3-46 8 15 8 34 2 46Z"/>
+            <path d="M362 372c-8-17-7-46 4-68 11 22 12 51 3 68Z"/>
+          </g>
+          <rect x="0" y="412" width="400" height="68" fill="#ecd0b1"/>
+          <path d="M0 412h400" stroke="#d8b08a" stroke-width="3"/>
+          <path d="M0 436h400M0 460h400" stroke="#dcb793" stroke-width="2" opacity=".8"/>
+          <path d="M58 412v68M144 412v68M230 412v68M316 412v68" stroke="#dcb793" stroke-width="2" opacity=".65"/>
+          <g transform="translate(292 384)">
+            <ellipse cx="32" cy="47" rx="40" ry="8" fill="#b98f6d" opacity=".45"/>
+            <rect x="6" y="26" width="62" height="9" rx="4.5" fill="#fff8ee"/>
+            <path d="M14 26c0-10 8-17 20-17h16c7 0 12 3 12 8s-6 9-14 9Z" fill="#fff8ee"/>
+            <path d="M52 22c6 0 9 2 9 5s-3 5-9 5" fill="none" stroke="#fff8ee" stroke-width="4" stroke-linecap="round"/>
+            <path d="M25 5c-4-5 4-7 0-12M36 6c-4-5 4-7 0-12" fill="none" stroke="#fff8ee" stroke-width="2.4" stroke-linecap="round" opacity=".75"/>
+            <path d="M17 26c0 7 5 12 12 12h10c6 0 10-4 11-9" fill="#c9773d" opacity=".35"/>
+          </g>
+          <g>
+            <path d="M-10 392c38-18 72-32 104-58 18-14 30-24 42-38" fill="none" stroke="#71523a" stroke-width="4.5" stroke-linecap="round"/>
+            <path d="M30 380c0-24-8-38-26-44 2 24 10 38 26 44Z" fill="#2f6f4f"/>
+            <path d="M58 366c6-22 20-32 40-34-8 22-22 32-40 34Z" fill="#3f8561"/>
+            <path d="M88 344c-4-20 2-36 16-48 6 22 0 38-16 48Z" fill="#2f6f4f"/>
+            <path d="M112 326c8-16 24-22 42-20-10 18-26 24-42 20Z" fill="#3f8561"/>
+            <ellipse cx="42" cy="402" rx="19" ry="15" transform="rotate(-18 42 402)" fill="#f2c14e"/>
+            <ellipse cx="36" cy="398" rx="6" ry="3.5" transform="rotate(-18 36 398)" fill="#f9dd8d"/>
+            <ellipse cx="80" cy="380" rx="17" ry="13.5" transform="rotate(-32 80 380)" fill="#f2c14e"/>
+            <ellipse cx="75" cy="376" rx="5" ry="3" transform="rotate(-32 75 376)" fill="#f9dd8d"/>
+            <ellipse cx="24" cy="367" rx="15" ry="12" transform="rotate(18 24 367)" fill="#f4cb62"/>
+          </g>
+        </g>
+      </svg>
+    </div>
+
+    <div class="float-card f1">
+      <div class="fc-ico"><img src="img/icons/caffe.svg" alt="" width="28" height="28"></div>
+      <div>
+        <strong>caffè</strong>
+        <small>[каффэ́] · кофе</small>
+      </div>
+      <button class="wave" type="button" data-speak="il caffè" aria-label="Прослушать: il caffè"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg></button>
+    </div>
+
+    <div class="float-card f2">
+      <div class="row">
+        <svg class="flame" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12.4 2.6c.7 3-1.6 4.6-2.7 6.5-1 1.7-.8 3.2.2 4.3-.1-1.7.8-2.9 2-3.9.2 2.1 1.6 3.2 2.6 4.6 1 1.4 1.2 3 .4 4.5 2.1-1.1 3.6-3.3 3.6-5.9 0-4.3-3.3-6.8-6.1-10.1Z" fill="#E57A32"/><path d="M11.9 21.4c2.8 0 5-2 5-4.8 0-1.9-1-3.3-2.5-4.5-.3 1.6-1.4 2.5-2.6 3.2-.1-1.3-.7-2.4-1.6-3.3-1.5 1.5-2.6 3.1-2.6 5 0 2.6 1.9 4.4 4.3 4.4Z" fill="#F3B545"/></svg>
+        <div>
+          <strong id="heroStreakTitle">Серия занятий</strong>
+          <small id="heroGoalSub">Цель дня: 0 из 15</small>
+        </div>
+      </div>
+      <div class="week-dots" id="heroWeekDots"></div>
+    </div>
+  </div>
+</template>
+
+<script src="js/lessons/lesson01.js"></script>
+<script src="js/lessons/lesson02.js"></script>
+<script src="js/lessons/lesson03.js"></script>
+<script src="js/lessons/lesson04.js"></script>
+<script src="js/lessons/lesson05.js"></script>
+<script src="js/lessons/lesson06.js"></script>
+<script src="js/lessons/lesson07.js"></script>
+<script src="js/lessons/lesson08.js"></script>
+<script src="js/lessons/lesson09.js"></script>
+<script src="js/lessons/lesson10.js"></script>
+<script src="js/lessons/lesson11.js"></script>
+<script src="js/lessons/lesson12.js"></script>
+<script src="js/final-test.js"></script>
+<script src="js/audio-data.js"></script>
+<script src="js/cards-media.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
