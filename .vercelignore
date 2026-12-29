@@ -1,0 +1,7 @@
+# Служебные файлы репозитория, не нужные на сайте
+.github/
+tools/
+README.md
+.gitignore
+.gitattributes
+.vercelignore

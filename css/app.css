@@ -276,6 +276,12 @@
 .fc-back .fc-hint kbd { background: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .16); color: #e6f0ea; }
 .fc-controls { margin-bottom: 0; }
 .fc-kbd { line-height: 1.7; }
+/* Блок «Дальше в колоде»: длинные слова и переводы обрезаются многоточием
+   и не растягивают страницу по горизонтали (мобильные + крупный текст). */
+.next-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.next-word { overflow: hidden; }
+.next-word > span:last-child { flex: 1 1 auto; min-width: 0; }
+.next-head { gap: 6px 10px; flex-wrap: wrap; }
 
 .fc-done {
   padding: 42px 28px 36px; border-radius: var(--r-xl); text-align: center;
@@ -408,6 +414,7 @@
   .grammar table { min-width: 460px; }
 }
 @media (max-width: 620px) {
+  .next-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .flashcard { min-height: 600px; }
   .fc-face { padding: 50px 16px 52px; }
   .fc-back .fc-hint, .fc-hint { font-size: .68rem; }
