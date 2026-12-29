@@ -11,6 +11,7 @@
   * карточки: у каждого слова есть мнемоника, все иллюстрации существуют;
   * озвучку: все клипы из манифеста лежат в audio/, лишних файлов нет;
   * шрифты: в fonts/ лежат 6 файлов WOFF2, встроенных в css/base.css;
+  * Firebase: локальные сборки SDK, публичный конфиг без секретов, правила Firestore;
   * общий размер сайта (для deed.page — не больше 25 МБ и 5000 файлов).
 """
 import json
@@ -50,6 +51,10 @@ REQUIRED = [
     "index.html", "favicon.svg", "README.md",
     "css/base.css", "css/app.css",
     "js/app.js", "js/audio-data.js", "js/cards-media.js", "js/final-test.js",
+    "js/firebase-config.js", "js/cloud.js", "firestore.rules",
+    "js/vendor/firebase/firebase-app-compat.js",
+    "js/vendor/firebase/firebase-auth-compat.js",
+    "js/vendor/firebase/firebase-firestore-compat.js",
 ] + ["js/lessons/lesson%02d.js" % i for i in range(1, 13)] + [
     "fonts/onest-normal-cyrillic.woff2", "fonts/onest-normal-latin.woff2",
     "fonts/lora-normal-cyrillic.woff2", "fonts/lora-normal-latin.woff2",
@@ -230,8 +235,65 @@ if re.search(r"url\('\.\./fonts/", css):
 else:
     ok("внешних ссылок на fonts/ в css/base.css нет")
 
+# ---------------------------------------------------------------- firebase
+section("8. Firebase: SDK, конфиг, правила")
+fb_cfg = read("js/firebase-config.js")
+if "projectId: 'impariamo-a1'" in fb_cfg and "apiKey: 'AIza" in fb_cfg and "appId: '1:" in fb_cfg:
+    ok("js/firebase-config.js: публичный конфиг проекта impariamo-a1 на месте")
+else:
+    fail("js/firebase-config.js: не найден ожидаемый публичный конфиг impariamo-a1")
+SECRET_MARKERS = ["private_key", "BEGIN PRIVATE KEY", "serviceAccount", "client_secret", "refresh_token"]
+leaked = [m for m in SECRET_MARKERS if m in fb_cfg]
+if leaked:
+    fail("js/firebase-config.js: похоже на секреты (%s) — серверные ключи нельзя хранить в репозитории" % ", ".join(leaked))
+else:
+    ok("js/firebase-config.js: секретов нет (только публичные ключи веб-клиента)")
+
+# SDK должен подключаться только из js/cloud.js (лениво) и лежать локально.
+app_js = read("js/app.js")
+vendored = {
+    "js/vendor/firebase/firebase-app-compat.js": 30000,
+    "js/vendor/firebase/firebase-auth-compat.js": 140000,
+    "js/vendor/firebase/firebase-firestore-compat.js": 500000,
+}
+for rel, min_size in vendored.items():
+    path = os.path.join(ROOT, rel)
+    size = os.path.getsize(path) if os.path.isfile(path) else 0
+    if size >= min_size:
+        ok("%s: %d КБ" % (rel, size // 1024))
+    else:
+        fail("%s: файл отсутствует или повреждён (%d байт)" % (rel, size))
+if re.search(r"gstatic\.com|firebasejs/\d", html) or re.search(r"https?://[^\"']*firebase", html):
+    fail("index.html подключает Firebase из сети — SDK должен лежать локально и грузиться лениво")
+else:
+    ok("index.html: нет внешних скриптов Firebase (SDK грузится лениво из js/vendor/firebase/)")
+cloud_js = read("js/cloud.js")
+if "firebase-app-compat.js" in cloud_js and "firebase-auth-compat.js" in cloud_js and "firebase-firestore-compat.js" in cloud_js:
+    ok("js/cloud.js: перечислены локальные файлы SDK")
+else:
+    fail("js/cloud.js: не найдены ссылки на локальные файлы SDK")
+
+rules = read("firestore.rules")
+rules_compact = re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", rules))
+rule_checks = [
+    ("rules_version = '2'" in rules, "rules_version = '2'"),
+    ("service cloud.firestore" in rules, "service cloud.firestore"),
+    ("match /users/{userId}" in rules, "match /users/{userId}"),
+    ("request.auth != null && request.auth.uid == userId" in rules_compact, "доступ только владельцу (request.auth.uid == userId)"),
+    ("match /{document=**}" in rules_compact and "allow read, write: if false" in rules_compact, "закрывающее правило для остальных документов"),
+]
+for cond, label in rule_checks:
+    if cond:
+        ok("firestore.rules: " + label)
+    else:
+        fail("firestore.rules: нет проверки «%s»" % label)
+if re.search(r"allow\s+read\s*,\s*write\s*:\s*if\s+true", rules_compact) or re.search(r"allow\s+write\s*:\s*if\s+request\.auth\s*!=\s*null\s*;", rules_compact):
+    fail("firestore.rules: найдено слишком широкое правило доступа")
+else:
+    ok("firestore.rules: широких правил доступа нет")
+
 # ---------------------------------------------------------------- size
-section("8. Размер сайта")
+section("9. Размер сайта")
 total = 0
 count = 0
 by_dir = {}

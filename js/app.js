@@ -197,17 +197,30 @@
       achievements: {},      // id → 'YYYY-MM-DD', когда открыто
       prefs: { sound: false, mnemonic: true, transcription: true, shuffle: false },
       listenedDialogue: false, // прослушан хотя бы один диалог целиком
-      created: todayKey()      // первый день занятий (для «С нами N дней»)
+      created: todayKey(),     // первый день занятий (для «С нами N дней»)
+      updatedAt: 0             // когда последний раз меняли цель или настройки (для слияния устройств)
     };
   }
   function freshState() {
-    return { lessons: {}, cards: {}, final: null, profile: freshProfile() };
+    return { lessons: {}, cards: {}, cardsMeta: {}, final: null, profile: freshProfile(), updatedAt: 0 };
   }
   function normalizeState(parsed) {
     const s = freshState();
     if (!parsed || typeof parsed !== 'object') return s;
     if (parsed.lessons && typeof parsed.lessons === 'object') s.lessons = parsed.lessons;
-    if (parsed.cards && typeof parsed.cards === 'object') s.cards = parsed.cards;
+    if (parsed.cards && typeof parsed.cards === 'object') {
+      Object.keys(parsed.cards).forEach(function (id) {
+        const v = parsed.cards[id];
+        if (v === 'known' || v === 'unknown') s.cards[id] = v;
+      });
+    }
+    // cardsMeta[id] — время последней оценки карточки (мс). Нужно, чтобы при слиянии
+    // двух устройств побеждала более свежая оценка. У старых сохранений меток нет — 0.
+    const meta = parsed.cardsMeta && typeof parsed.cardsMeta === 'object' ? parsed.cardsMeta : {};
+    Object.keys(s.cards).forEach(function (id) {
+      s.cardsMeta[id] = typeof meta[id] === 'number' && isFinite(meta[id]) ? meta[id] : 0;
+    });
+    if (typeof parsed.updatedAt === 'number' && isFinite(parsed.updatedAt)) s.updatedAt = parsed.updatedAt;
     if (parsed.final) s.final = parsed.final;
     const p = parsed.profile && typeof parsed.profile === 'object' ? parsed.profile : {};
     const pr = s.profile;
@@ -222,6 +235,7 @@
     }
     if (typeof p.listenedDialogue === 'boolean') pr.listenedDialogue = p.listenedDialogue;
     if (typeof p.created === 'string') pr.created = p.created;
+    if (typeof p.updatedAt === 'number' && isFinite(p.updatedAt)) pr.updatedAt = p.updatedAt;
     return s;
   }
   function loadState() {
@@ -231,12 +245,18 @@
       return normalizeState(JSON.parse(raw));
     } catch (e) { return freshState(); }
   }
+  function persistLocal() {
+    return store.write(JSON.stringify(state));
+  }
   function saveState() {
-    const ok = store.write(JSON.stringify(state));
+    state.updatedAt = Date.now();
+    const ok = persistLocal();
     if (!ok && !storageWarned) {
       storageWarned = true;
       toast('Браузер запрещает сохранение: прогресс останется только до закрытия вкладки');
     }
+    // Если пользователь вошёл в аккаунт — отправим изменения в облако (с задержкой 2 с).
+    scheduleCloudSync();
     return ok;
   }
   function storageNote() {
@@ -349,6 +369,246 @@
       sideCardsCount.textContent = String(left);
       sideCardsCount.classList.toggle('hot', s.unknown > 0);
       sideCardsCount.title = 'Осталось выучить слов: ' + left + (s.unknown ? ' · «Не знаю»: ' + s.unknown : '');
+    }
+    syncAccountAvatar();
+  }
+
+  // ======================================================
+  //  АККАУНТ И ОБЛАЧНАЯ СИНХРОНИЗАЦИЯ (Firebase, js/cloud.js)
+  //  Локальные данные — главные: без входа всё работает как раньше.
+  //  После входа прогресс объединяется с облачным (mergeStates) и
+  //  отправляется в Firestore с задержкой ~2 с после каждого изменения.
+  // ======================================================
+  const Cloud = window.ImpariamoCloud || null;
+  let cloudUser = null;            // firebase.User | null
+  let cloudReady = false;          // SDK загружен, слушатель входа подключён
+  let cloudLoading = null;         // Promise загрузки SDK
+  let cloudLoadError = false;      // не удалось загрузить SDK
+  let syncState = { status: 'guest', lastAt: 0, error: '' };
+  let syncTimer = null;
+  let syncInFlight = null;
+  let syncQueued = false;
+  let cloudResetPending = false;   // «Сбросить весь прогресс»: перезаписать облако без слияния
+  let applyingRemote = false;
+
+  // Состояние экрана «Аккаунт» (переживает перерисовки, пока открыт раздел)
+  let accountMode = 'login';       // 'login' | 'register' | 'forgot'
+  let accountMsg = null;           // { type: 'ok' | 'error' | 'info', text }
+  let accountEmail = '';           // подставляется в форму после ошибки
+  let accountShowDelete = false;
+
+  function cloudAvailable() { return !!(Cloud && Cloud.available()); }
+
+  function ensureCloud() {
+    if (!cloudAvailable()) return Promise.resolve(false);
+    if (cloudReady) return Promise.resolve(true);
+    if (cloudLoading) return cloudLoading;
+    cloudLoadError = false;
+    cloudLoading = Cloud.init(onCloudAuth, onCloudRedirectError).then(function () {
+      cloudLoading = null;
+      cloudReady = true;
+      if (cloudUser) {
+        setSyncState('saving');
+        syncNow();
+      }
+      return true;
+    }).catch(function () {
+      cloudLoading = null;
+      cloudLoadError = true;
+      return false;
+    });
+    return cloudLoading;
+  }
+
+  function onCloudRedirectError(err) {
+    const text = Cloud.errorMessage(err);
+    if (!text) return;
+    accountMsg = { type: 'error', text: text };
+    toast(text);
+  }
+
+  function onCloudAuth(user) {
+    const prev = cloudUser;
+    cloudUser = user || null;
+    if (cloudUser && (!prev || prev.uid !== cloudUser.uid)) {
+      // вход (или смена аккаунта): объединяем локальный и облачный прогресс
+      cloudResetPending = false;
+      if (cloudReady) { setSyncState('saving'); syncNow(); }
+      if (currentRoute.name === 'account') renderAccount();
+    } else if (!cloudUser && prev) {
+      // выход: локальный прогресс остаётся в браузере
+      cancelScheduledSync();
+      syncInFlight = null;
+      syncQueued = false;
+      cloudResetPending = false;
+      setSyncState('guest');
+      if (currentRoute.name === 'account') renderAccount();
+      else if (currentRoute.name === 'profile') renderProfile();
+      else if (currentRoute.name === 'home') renderHome();
+    }
+    updateChrome();
+    updateSyncIndicators();
+  }
+
+  function setSyncState(status) {
+    syncState.status = status;
+    updateSyncIndicators();
+  }
+
+  function cancelScheduledSync() {
+    if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+  }
+
+  function scheduleCloudSync(delay) {
+    if (!cloudReady || !cloudUser || applyingRemote || !Cloud) return;
+    if (typeof delay === 'number' && delay === 0) {
+      cancelScheduledSync();
+      syncNow();
+      return;
+    }
+    if (syncTimer) clearTimeout(syncTimer);
+    // Сразу показываем «Сохранение…» (или «Нет сети…»), не дожидаясь дебаунса.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) setSyncState('offline');
+    else if (syncState.status !== 'saving') setSyncState('saving');
+    syncTimer = setTimeout(function () { syncTimer = null; syncNow(); }, typeof delay === 'number' ? delay : 2000);
+  }
+
+  function syncNow() {
+    if (!cloudReady || !cloudUser || !Cloud) return Promise.resolve();
+    if (syncInFlight) { syncQueued = true; return syncInFlight; }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setSyncState('offline');
+      return Promise.resolve();
+    }
+    const uid = cloudUser.uid;
+    const localSnapshot = JSON.parse(JSON.stringify(state));
+    const replace = cloudResetPending;
+    setSyncState('saving');
+    let p = null;
+    p = Cloud.sync(uid, localSnapshot, { replace: replace }).then(function (merged) {
+      if (syncInFlight !== p) return;
+      syncInFlight = null;
+      if (!cloudUser || cloudUser.uid !== uid) return;
+      if (replace) cloudResetPending = false;
+      let changed = false;
+      let needsMore = false;
+      applyingRemote = true;
+      try {
+        // Пока шла транзакция, пользователь мог что-то отметить: ещё раз объединяем
+        // текущее локальное состояние с тем, что уже записано в облако.
+        const next = Cloud.mergeStates(state, merged);
+        const nextJson = JSON.stringify(next);
+        changed = nextJson !== JSON.stringify(state);
+        needsMore = nextJson !== JSON.stringify(merged);
+        if (changed) {
+          state = normalizeState(next);
+          persistLocal();
+        }
+      } finally { applyingRemote = false; }
+      syncState.lastAt = Date.now();
+      setSyncState('saved');
+      if (changed) afterRemoteApplied();
+      if (needsMore) { syncQueued = false; scheduleCloudSync(500); }
+      else if (syncQueued) { syncQueued = false; scheduleCloudSync(500); }
+    }).catch(function (err) {
+      if (syncInFlight !== p) return;
+      syncInFlight = null;
+      if (!cloudUser || cloudUser.uid !== uid) return;
+      const code = err && (err.code || err.message) || '';
+      const offline = (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        code === 'unavailable' || code === 'deadline-exceeded';
+      if (offline) {
+        setSyncState('offline');
+      } else {
+        syncState.error = Cloud.errorMessage(err);
+        syncState.status = 'error';
+        updateSyncIndicators();
+      }
+      if (syncQueued) { syncQueued = false; scheduleCloudSync(3000); }
+    });
+    syncInFlight = p;
+    return p;
+  }
+
+  // Облачные изменения применились к локальному state: обновляем интерфейс.
+  function afterRemoteApplied() {
+    updateChrome();
+    updateSidebar(currentRoute);
+    updateSyncIndicators();
+    if (currentRoute.name === 'profile') renderProfile();
+    else if (currentRoute.name === 'home') renderHome();
+    else if (currentRoute.name === 'account' && !isEditingInView()) renderAccount();
+  }
+
+  function isEditingInView() {
+    const el = document.activeElement;
+    if (!el || !view.contains(el)) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    return tag === 'input' || tag === 'textarea' || tag === 'select';
+  }
+
+  function maybePullCloud() {
+    if (!cloudReady || !cloudUser) return;
+    if (Date.now() - syncState.lastAt < 4000 && syncState.status !== 'offline') return;
+    syncNow();
+  }
+
+  function fmtSyncTime(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    const now = new Date();
+    const time = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    if (dayKey(d) === dayKey(now)) return 'сегодня в ' + time;
+    const y = addDays(now, -1);
+    if (dayKey(d) === dayKey(y)) return 'вчера в ' + time;
+    return d.getDate() + '.' + pad2(d.getMonth() + 1) + '.' + d.getFullYear() + ' в ' + time;
+  }
+
+  function syncStatusInfo() {
+    const st = syncState.status;
+    if (st === 'saving') return { cls: 'saving', label: 'Сохранение…' };
+    if (st === 'saved') return { cls: 'ok', label: 'Сохранено' };
+    if (st === 'offline') return { cls: 'warn', label: 'Нет сети — сохраним позже' };
+    if (st === 'error') return { cls: 'err', label: 'Ошибка синхронизации' };
+    return { cls: 'idle', label: 'Готово к синхронизации' };
+  }
+
+  // Обновляет индикаторы синхронизации на страницах «Аккаунт» и «Профиль» без перерисовки форм.
+  function updateSyncIndicators() {
+    const info = syncStatusInfo();
+    document.querySelectorAll('[data-sync-badge]').forEach(function (el) {
+      el.textContent = info.label;
+      el.className = 'sync-badge sync-' + info.cls;
+    });
+    const timeText = syncState.lastAt ? 'Последняя синхронизация: ' + fmtSyncTime(syncState.lastAt) : 'Синхронизация ещё не выполнялась';
+    document.querySelectorAll('[data-sync-time]').forEach(function (el) { el.textContent = timeText; });
+    document.querySelectorAll('[data-sync-error]').forEach(function (el) {
+      el.textContent = syncState.status === 'error' ? (syncState.error || '') : '';
+      el.hidden = syncState.status !== 'error';
+    });
+    document.querySelectorAll('[data-sync-btn]').forEach(function (el) {
+      el.disabled = syncState.status === 'saving';
+    });
+  }
+
+  // ---------- Аватар и подпись пользователя ----------
+  function userInitial() {
+    if (!cloudUser) return 'Я';
+    const name = (cloudUser.displayName || '').trim();
+    const src = name || cloudUser.email || '';
+    return src ? src.charAt(0).toUpperCase() : 'A';
+  }
+  function userDisplayName() {
+    if (!cloudUser) return 'Гость';
+    return (cloudUser.displayName || '').trim() || 'Без имени';
+  }
+  function syncAccountAvatar() {
+    const top = document.getElementById('topAvatar');
+    if (top) {
+      top.textContent = userInitial();
+      top.classList.toggle('signed-in', !!cloudUser);
+      top.setAttribute('aria-label', cloudUser ? 'Аккаунт: ' + (cloudUser.email || '') : 'Аккаунт');
+      top.setAttribute('title', cloudUser ? (cloudUser.displayName || cloudUser.email || 'Аккаунт') : 'Войти в аккаунт');
     }
   }
 
@@ -1863,6 +2123,7 @@
           state.cards[c.id] = 'unknown';
           cardsSkipped[c.id] = true;
         }
+        state.cardsMeta[c.id] = Date.now(); // время оценки — для слияния устройств
         cardsPriority = null;
         cardsFlipped = false;
         saveState();
@@ -1891,6 +2152,7 @@
     if (shuffleBtn) shuffleBtn.addEventListener('click', function () {
       cardsShuffled = !cardsShuffled;
       state.profile.prefs.shuffle = cardsShuffled;
+      state.profile.updatedAt = Date.now();
       saveState();
       if (cardsShuffled) cardsOrder = shuffleArray(all.map(function (c) { return c.id; }));
       cardsFlipped = false;
@@ -1902,10 +2164,10 @@
     view.querySelectorAll('[data-deck-reset]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         if (isReview) {
-          unknownAll.forEach(function (c) { delete state.cards[c.id]; });
+          unknownAll.forEach(function (c) { delete state.cards[c.id]; delete state.cardsMeta[c.id]; });
           toast('Список «Не знаю» очищен — слова снова в обычных колодах');
         } else {
-          filtered.forEach(function (c) { delete state.cards[c.id]; });
+          filtered.forEach(function (c) { delete state.cards[c.id]; delete state.cardsMeta[c.id]; });
           toast('Прогресс колоды сброшен — можно повторять заново');
         }
         saveState();
@@ -2082,9 +2344,44 @@
     const passedPct = LESSONS.length ? Math.round(s.passedLessons / LESSONS.length * 100) : 0;
     const knownPct = s.totalCards ? Math.round(s.known / s.totalCards * 100) : 0;
 
+    // ---- блок аккаунта в правой колонке ----
+    const syncInfo = syncStatusInfo();
+    const syncTimeLine = syncState.lastAt ? 'Последняя синхронизация: ' + fmtSyncTime(syncState.lastAt) : 'Синхронизация ещё не выполнялась';
+    const accountCardHtml = cloudUser
+      ? '<section class="panel account-card reveal">' +
+          '<div class="eyebrow">Account · облако</div>' +
+          '<h2>Прогресс в аккаунте</h2>' +
+          '<p>Прогресс сохраняется и в этом браузере, и в облаке — его можно продолжить на другом устройстве.</p>' +
+          '<div class="account-user">' +
+            '<span class="au-ava">' + esc(userInitial()) + '</span>' +
+            '<div>' +
+              '<b>' + esc((cloudUser.displayName || '').trim() || 'Аккаунт Impariamo!') + '</b>' +
+              '<small>' + esc(cloudUser.email || '') + '</small>' +
+            '</div>' +
+            '<span class="sync-badge sync-' + syncInfo.cls + '" data-sync-badge>' + esc(syncInfo.label) + '</span>' +
+          '</div>' +
+          '<a class="btn btn-cream btn-sm" href="#/account">Открыть аккаунт</a>' +
+          '<div class="fine" data-sync-time>' + esc(syncTimeLine) + '</div>' +
+        '</section>'
+      : '<section class="panel account-card reveal">' +
+          '<div class="eyebrow">Account</div>' +
+          '<h2>Сохрани прогресс в аккаунте</h2>' +
+          '<p>Сейчас цель дня, серия, достижения и пройденные уроки хранятся только в этом браузере. Войди или зарегистрируйся — прогресс сохранится в облаке и будет доступен на другом устройстве.</p>' +
+          '<div class="account-user">' +
+            '<span class="au-ava">Я</span>' +
+            '<div>' +
+              '<b>Гостевой режим</b>' +
+              '<small>Без регистрации · данные в этом браузере</small>' +
+            '</div>' +
+            '<span class="ok">Локально</span>' +
+          '</div>' +
+          '<a class="btn btn-cream btn-sm" href="#/account">Войти или зарегистрироваться</a>' +
+          '<div class="fine">Учиться без аккаунта можно как раньше</div>' +
+        '</section>';
+
     view.innerHTML =
       '<div class="profile-head reveal">' +
-        '<div class="profile-ava" aria-hidden="true">Я</div>' +
+        '<div class="profile-ava' + (cloudUser ? ' signed-in' : '') + '" aria-hidden="true">' + esc(userInitial()) + '</div>' +
         '<div class="profile-title">' +
           '<h1>Ciao! <em>Continua così.</em></h1>' +
           '<p>С нами ' + daysWithUs + ' ' + plural(daysWithUs, 'день', 'дня', 'дней') + ' · пройдено ' + s.passedLessons + ' из ' + LESSONS.length + ' уроков · слов «Знаю»: ' + s.known + ' из ' + s.totalCards + '</p>' +
@@ -2148,21 +2445,7 @@
         '</div>' +
 
         '<div class="profile-col">' +
-          '<section class="panel account-card reveal">' +
-            '<div class="eyebrow">Account · скоро</div>' +
-            '<h2>Синхронизация — в планах</h2>' +
-            '<p>Сейчас цель дня, серия, достижения и пройденные уроки хранятся только в этом браузере. Аккаунт и синхронизация между устройствами появятся позже.</p>' +
-            '<div class="account-user">' +
-              '<span class="au-ava">Я</span>' +
-              '<div>' +
-                '<b>Локальный профиль</b>' +
-                '<small>Без регистрации · данные в этом браузере</small>' +
-              '</div>' +
-              '<span class="ok">Локально</span>' +
-            '</div>' +
-            '<a class="btn btn-cream btn-sm" href="#/account">Подробнее об аккаунте</a>' +
-            '<div class="fine">Регистрация пока не подключена</div>' +
-          '</section>' +
+          accountCardHtml +
 
           '<section class="panel reveal">' +
             '<div class="panel-head">' +
@@ -2190,57 +2473,600 @@
             '<div class="switch-row"><span>Перемешивать карточки</span><button class="switch' + (p.prefs.shuffle ? '' : ' off') + '" type="button" role="switch" aria-checked="' + p.prefs.shuffle + '" data-pref="shuffle" aria-label="Перемешивать карточки"></button></div>' +
           '</section>' +
 
-          '<div class="view-foot" style="margin-top:4px">Прогресс хранится локально: ' + esc(storageNote()) + '.</div>' +
+          '<div class="view-foot" style="margin-top:4px">Прогресс хранится локально: ' + esc(storageNote()) + (cloudUser ? ' · и синхронизируется с аккаунтом.' : '.') + '</div>' +
         '</div>' +
       '</div>';
   }
 
   // ======================================================
-  //  ACCOUNT (заглушка: регистрация пока не подключена)
+  //  ACCOUNT (Firebase: вход, регистрация, профиль, синхронизация)
   // ======================================================
+  const GOOGLE_SVG = '<svg class="g-ico" viewBox="0 0 18 18" aria-hidden="true"><path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62Z"/><path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.33A9 9 0 0 0 9 18Z"/><path fill="#FBBC05" d="M3.97 10.72a5.4 5.4 0 0 1 0-3.44V4.95H.96a9 9 0 0 0 0 8.1l3.01-2.33Z"/><path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58C13.47.9 11.43 0 9 0A9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58Z"/></svg>';
+
+  function accMsgHtml() {
+    if (!accountMsg) return '';
+    const t = accountMsg.type === 'ok' ? 'ok' : (accountMsg.type === 'info' ? 'info' : 'error');
+    const role = t === 'error' ? 'alert' : 'status';
+    return '<div class="acc-msg acc-msg-' + t + '" role="' + role + '">' + esc(accountMsg.text) + '</div>';
+  }
+  function accField(id, label, type, value, autocomplete, extra) {
+    return '<label class="acc-field" for="' + id + '"><span>' + label + '</span>' +
+      '<input class="acc-input" id="' + id + '" name="' + id + '" type="' + type + '" value="' + esc(value || '') + '" autocomplete="' + autocomplete + '"' + (extra || '') + '></label>';
+  }
+  function accPassField(id, label, autocomplete, extra) {
+    return '<label class="acc-field" for="' + id + '"><span>' + label + '</span>' +
+      '<input class="acc-input" id="' + id + '" name="' + id + '" type="password" value="" autocomplete="' + autocomplete + '"' + (extra || '') + '></label>';
+  }
+  function accBusy(btn, on, text) {
+    if (!btn) return;
+    if (on) {
+      btn.dataset.label = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = esc(text || 'Подожди…');
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.label) { btn.innerHTML = btn.dataset.label; delete btn.dataset.label; }
+    }
+  }
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
   function renderAccount() {
-    view.innerHTML =
-      '<div class="page-head reveal">' +
-        '<div>' +
-          '<div class="eyebrow">Account · presto disponibile</div>' +
-          '<h1>Аккаунт <em>скоро</em></h1>' +
-          '<p class="lead">Регистрация, вход и синхронизация между устройствами пока не подключены — мы честно говорим об этом заранее.</p>' +
+    if (!cloudAvailable()) {
+      const fileNote = location.protocol === 'file:'
+        ? 'Сейчас страница открыта как файл (file://). Вход в аккаунт и синхронизация работают только на сайте, открытом по адресу https://… — например, на <a href="https://impariamo-a1.vercel.app/#/account" target="_blank" rel="noopener">impariamo-a1.vercel.app</a>.'
+        : 'Не удалось найти настройки Firebase (js/firebase-config.js), поэтому вход в аккаунт недоступен.';
+      view.innerHTML =
+        '<div class="page-head reveal">' +
+          '<div>' +
+            '<div class="eyebrow">Account</div>' +
+            '<h1>Аккаунт <em>Impariamo!</em></h1>' +
+            '<p class="lead">Аккаунт нужен, чтобы прогресс сохранялся в облаке и открывался на телефоне и компьютере. Учиться без него можно как раньше.</p>' +
+          '</div>' +
+          '<a class="btn btn-light btn-sm" href="#/home">← К программе</a>' +
         '</div>' +
-        '<a class="btn btn-light btn-sm" href="#/home">← К программе</a>' +
-      '</div>' +
-      '<div class="account-grid">' +
-        '<section class="panel account-hero reveal">' +
-          '<div class="account-ico"><img src="img/icons/libro.svg" alt="" width="44" height="44"></div>' +
-          '<div class="eyebrow">Что уже работает</div>' +
-          '<h2>Учись без регистрации</h2>' +
-          '<p>Курс полностью доступен без аккаунта: 12 уроков, упражнения, тесты и 365 карточек. Цель дня, серия занятий, достижения и настройки уже сохраняются в этом браузере автоматически.</p>' +
-          '<ul class="check-list">' +
-            '<li><span class="tick">✓</span><span>Прогресс по урокам, упражнениям и мини-тестам</span></li>' +
-            '<li><span class="tick">✓</span><span>Карточки «Знаю» / «Не знаю» и отдельная колода повторения</span></li>' +
-            '<li><span class="tick">✓</span><span>Ежедневная цель, серия дней и достижения</span></li>' +
-            '<li><span class="tick">✓</span><span>Крупный размер текста и настройки карточек</span></li>' +
-          '</ul>' +
+        '<section class="panel acc-note reveal">' +
+          '<div class="account-ico"><img src="img/icons/globus.svg" alt="" width="44" height="44"></div>' +
+          '<div class="eyebrow">Локальный режим</div>' +
+          '<h2>Здесь вход в аккаунт недоступен</h2>' +
+          '<p>' + fileNote + '</p>' +
+          '<p>Весь курс, карточки и достижения работают без аккаунта. Прогресс хранится локально: ' + esc(storageNote()) + '.</p>' +
           '<div class="account-actions">' +
             '<a class="btn btn-green" href="#/home">Продолжить обучение →</a>' +
             '<a class="btn btn-light" href="#/profile">Мой прогресс</a>' +
           '</div>' +
+          '<div class="fine">Открыть сайт с аккаунтом: <a href="https://impariamo-a1.vercel.app/#/account" target="_blank" rel="noopener">impariamo-a1.vercel.app</a></div>' +
         '</section>' +
-        '<section class="panel reveal">' +
-          '<div class="panel-head">' +
+        '<div class="view-foot">Impariamo! · Italiano A1 · прогресс хранится в этом браузере</div>';
+      return;
+    }
+
+    if (!cloudReady) {
+      if (cloudLoadError) {
+        view.innerHTML =
+          '<div class="page-head reveal">' +
             '<div>' +
-              '<div class="eyebrow">В планах</div>' +
-              '<h2>Что появится вместе с аккаунтом</h2>' +
-              '<p>Точные сроки пока не называем — сначала нужно выбрать способ входа.</p>' +
+              '<div class="eyebrow">Account</div>' +
+              '<h1>Аккаунт <em>Impariamo!</em></h1>' +
             '</div>' +
-            '<span class="badge badge-sole">скоро</span>' +
           '</div>' +
-          '<div class="plan-row"><span class="plan-dot">1</span><div><strong>Сохранение прогресса в профиле</strong><small>Цель дня, серия, достижения и пройденные уроки не потеряются при смене устройства или очистке браузера.</small></div></div>' +
-          '<div class="plan-row"><span class="plan-dot">2</span><div><strong>Вход с телефона и компьютера</strong><small>Один аккаунт — один прогресс: начал в дороге, продолжил дома.</small></div></div>' +
-          '<div class="plan-row"><span class="plan-dot">3</span><div><strong>Синхронизация настроек и карточек</strong><small>Колода «Не знаю», цель дня и размер текста будут доступны везде.</small></div></div>' +
-          '<div class="note" style="margin-top:16px"><strong>Важно:</strong> сейчас здесь нет ни формы входа, ни сбора почты — только описание будущей возможности. Прогресс хранится локально: ' + esc(storageNote()) + '.</div>' +
+          '<section class="panel acc-note reveal">' +
+            '<h2>Не удалось загрузить модуль входа</h2>' +
+            '<p>Проверь соединение с интернетом и попробуй ещё раз. Без аккаунта курс работает как обычно — прогресс сохраняется в этом браузере.</p>' +
+            '<div class="account-actions">' +
+              '<button class="btn btn-green" type="button" id="accRetry">Попробовать снова</button>' +
+              '<a class="btn btn-light" href="#/home">Продолжить обучение</a>' +
+            '</div>' +
+          '</section>';
+        const retry = view.querySelector('#accRetry');
+        if (retry) retry.addEventListener('click', function () {
+          accountMsg = null;
+          ensureCloud().then(function () { if (currentRoute.name === 'account') renderAccount(); });
+          renderAccount();
+        });
+        return;
+      }
+      view.innerHTML =
+        '<div class="page-head reveal">' +
+          '<div>' +
+            '<div class="eyebrow">Account</div>' +
+            '<h1>Аккаунт <em>Impariamo!</em></h1>' +
+          '</div>' +
+        '</div>' +
+        '<section class="panel acc-note reveal acc-loading" aria-busy="true">' +
+          '<div class="acc-spinner" aria-hidden="true"></div>' +
+          '<h2>Загружаем защищённый вход…</h2>' +
+          '<p>Это займёт секунду. Курс и прогресс уже доступны — идут только вход и синхронизация.</p>' +
+        '</section>';
+      ensureCloud().then(function () { if (currentRoute.name === 'account') renderAccount(); });
+      return;
+    }
+
+    if (cloudUser) { renderAccountUser(); return; }
+    renderAccountGuest();
+  }
+
+  // ---------- Экран для гостя: вход, регистрация, восстановление пароля ----------
+  function renderAccountGuest() {
+    const isReg = accountMode === 'register';
+    const isForgot = accountMode === 'forgot';
+
+    const heroHtml =
+      '<section class="panel account-hero reveal">' +
+        '<div class="account-ico"><img src="img/icons/libro.svg" alt="" width="44" height="44"></div>' +
+        '<div class="eyebrow">Что уже работает</div>' +
+        '<h2>Учись без регистрации</h2>' +
+        '<p>Курс полностью доступен без аккаунта: 12 уроков, упражнения, тесты и 365 карточек. Цель дня, серия занятий, достижения и настройки сохраняются в этом браузере автоматически.</p>' +
+        '<ul class="check-list">' +
+          '<li><span class="tick">✓</span><span>Прогресс по урокам, упражнениям и мини-тестам</span></li>' +
+          '<li><span class="tick">✓</span><span>Карточки «Знаю» / «Не знаю» и отдельная колода повторения</span></li>' +
+          '<li><span class="tick">✓</span><span>Ежедневная цель, серия дней и достижения</span></li>' +
+          '<li><span class="tick">✓</span><span>Крупный размер текста и настройки карточек</span></li>' +
+        '</ul>' +
+        '<div class="account-actions">' +
+          '<a class="btn btn-green" href="#/home">Продолжить обучение →</a>' +
+          '<a class="btn btn-light" href="#/profile">Мой прогресс</a>' +
+        '</div>' +
+      '</section>';
+
+    let authHtml;
+    if (isForgot) {
+      authHtml =
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Recupero password</div>' +
+            '<h2>Забыли пароль?</h2>' +
+            '<p>Пришлём на почту письмо со ссылкой для смены пароля. Ссылка действует один час.</p>' +
+          '</div>' +
+        '</div>' +
+        '<form id="accForgotForm" class="acc-form" novalidate>' +
+          accField('accEmail', 'Почта', 'email', accountEmail, 'email', ' inputmode="email" autocapitalize="off" spellcheck="false" placeholder="nome@esempio.it"') +
+          '<button class="btn btn-green acc-submit" type="submit">Отправить письмо</button>' +
+        '</form>' +
+        '<div class="acc-alt"><button class="acc-link" type="button" data-acc-mode="login">← Вернуться ко входу</button></div>' +
+        accMsgHtml() +
+        '<div class="fine">Письмо приходит с адреса noreply@impariamo-a1.firebaseapp.com — если его нет во «Входящих», проверь папку «Спам».</div>';
+    } else {
+      authHtml =
+        '<div class="acc-tabs" role="tablist" aria-label="Вход или регистрация">' +
+          '<button class="acc-tab' + (!isReg ? ' active' : '') + '" type="button" role="tab" aria-selected="' + (!isReg) + '" data-acc-mode="login">Вход</button>' +
+          '<button class="acc-tab' + (isReg ? ' active' : '') + '" type="button" role="tab" aria-selected="' + isReg + '" data-acc-mode="register">Регистрация</button>' +
+        '</div>' +
+        '<button class="btn btn-google acc-google" type="button" id="accGoogleBtn">' + GOOGLE_SVG + '<span>Войти через Google</span></button>' +
+        '<div class="acc-divider"><span>или по почте</span></div>' +
+        '<form id="accAuthForm" class="acc-form" novalidate>' +
+          (isReg ? accField('accName', 'Как тебя зовут <small>(необязательно)</small>', 'text', '', 'name', ' maxlength="60" placeholder="Например, Анна"') : '') +
+          accField('accEmail', 'Почта', 'email', accountEmail, 'email', ' inputmode="email" autocapitalize="off" spellcheck="false" placeholder="nome@esempio.it"') +
+          accPassField('accPassword', 'Пароль', isReg ? 'new-password' : 'current-password', isReg ? ' minlength="6" placeholder="Минимум 6 символов"' : ' placeholder="Твой пароль"') +
+          '<button class="btn btn-primary acc-submit" type="submit">' + (isReg ? 'Создать аккаунт' : 'Войти') + '</button>' +
+        '</form>' +
+        (!isReg
+          ? '<div class="acc-alt"><button class="acc-link" type="button" data-acc-mode="forgot">Забыли пароль?</button></div>'
+          : '<div class="fine">Регистрируясь, ты соглашаешься, что прогресс будет храниться в облаке Firebase. Письма с подтверждением не будет — аккаунт активен сразу.</div>') +
+        accMsgHtml() +
+        '<div class="acc-hint"><strong>Совет:</strong> если ты уже регистрировался по почте, входи так же. Чтобы потом входить через Google без потери прогресса, привяжи Google в профиле.</div>';
+    }
+
+    view.innerHTML =
+      '<div class="page-head reveal">' +
+        '<div>' +
+          '<div class="eyebrow">Account</div>' +
+          '<h1>Аккаунт <em>Impariamo!</em></h1>' +
+          '<p class="lead">Войди, чтобы прогресс сохранялся в облаке и был доступен на всех устройствах. Всё, что уже пройдено в этом браузере, объединится с аккаунтом автоматически.</p>' +
+        '</div>' +
+        '<a class="btn btn-light btn-sm" href="#/home">← К программе</a>' +
+      '</div>' +
+      '<div class="account-grid">' +
+        heroHtml +
+        '<section class="panel acc-auth reveal">' +
+          authHtml +
         '</section>' +
       '</div>' +
-      '<div class="view-foot">Impariamo! · Italiano A1 · без регистрации и рекламы</div>';
+      '<div class="view-foot">Impariamo! · Italiano A1 · прогресс не теряется: локально или в аккаунте</div>';
+
+    // ---- обработчики ----
+    view.querySelectorAll('[data-acc-mode]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        accountMode = b.getAttribute('data-acc-mode') || 'login';
+        accountMsg = null;
+        renderAccount();
+        const first = view.querySelector('.acc-input');
+        if (first) first.focus();
+      });
+    });
+
+    const gbtn = view.querySelector('#accGoogleBtn');
+    if (gbtn) gbtn.addEventListener('click', function () {
+      if (gbtn.disabled) return;
+      accountMsg = null;
+      accBusy(gbtn, true, 'Открываем Google…');
+      Cloud.signInGoogle().then(function (user) {
+        // при входе через redirect страница перезагрузится сама; при успехе onCloudAuth откроет профиль
+        if (user && currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(gbtn, false);
+        const text = Cloud.errorMessage(err);
+        if (!text) return; // пользователь сам закрыл окно-запрос
+        accountMsg = { type: 'error', text: text };
+        renderAccount();
+      });
+    });
+
+    const form = view.querySelector('#accAuthForm');
+    if (form) form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const emailEl = view.querySelector('#accEmail');
+      const passEl = view.querySelector('#accPassword');
+      const nameEl = view.querySelector('#accName');
+      const email = (emailEl ? emailEl.value : '').trim();
+      const pass = passEl ? passEl.value : '';
+      const name = nameEl ? nameEl.value : '';
+      accountEmail = email;
+      if (!EMAIL_RE.test(email)) {
+        accountMsg = { type: 'error', text: 'Проверь адрес почты: похоже, в нём опечатка.' };
+        renderAccount();
+        return;
+      }
+      if (isReg && pass.length < 6) {
+        accountMsg = { type: 'error', text: 'Придумай пароль не короче 6 символов.' };
+        renderAccount();
+        return;
+      }
+      if (!pass) {
+        accountMsg = { type: 'error', text: 'Введи пароль.' };
+        renderAccount();
+        return;
+      }
+      accountMsg = null;
+      const btn = form.querySelector('button[type="submit"]');
+      accBusy(btn, true, isReg ? 'Создаём аккаунт…' : 'Входим…');
+      const op = isReg ? Cloud.signUp(email, pass, name) : Cloud.signIn(email, pass);
+      op.then(function () {
+        accountEmail = '';
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+        const pe = view.querySelector('#accPassword');
+        if (pe) pe.focus();
+      });
+    });
+
+    const fform = view.querySelector('#accForgotForm');
+    if (fform) fform.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const emailEl = view.querySelector('#accEmail');
+      const email = (emailEl ? emailEl.value : '').trim();
+      accountEmail = email;
+      if (!EMAIL_RE.test(email)) {
+        accountMsg = { type: 'error', text: 'Проверь адрес почты: похоже, в нём опечатка.' };
+        renderAccount();
+        return;
+      }
+      const btn = fform.querySelector('button[type="submit"]');
+      accBusy(btn, true, 'Отправляем…');
+      Cloud.resetPassword(email).then(function () {
+        accountMsg = { type: 'ok', text: 'Письмо со ссылкой для смены пароля отправлено на ' + email + '. Если его нет во «Входящих», проверь папку «Спам».' };
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        if (currentRoute.name === 'account') renderAccount();
+      });
+    });
+  }
+
+  // ---------- Экран вошедшего пользователя ----------
+  function renderAccountUser() {
+    const user = cloudUser;
+    const s = profileStats();
+    const hasPass = Cloud.hasPassword(user);
+    const hasG = Cloud.hasGoogle(user);
+    const displayName = (user.displayName || '').trim();
+    const unlockedCount = ACHIEVEMENTS.filter(function (a) { return !!state.profile.achievements[a.id]; }).length;
+    const syncInfo = syncStatusInfo();
+    const syncTimeLine = syncState.lastAt ? 'Последняя синхронизация: ' + fmtSyncTime(syncState.lastAt) : 'Синхронизация ещё не выполнялась';
+    const providerBadges =
+      (hasG ? '<span class="badge badge-sole">Google</span>' : '') +
+      (hasPass ? '<span class="badge badge-green">Почта и пароль</span>' : '');
+
+    // левая колонка: профиль + синхронизация
+    const profilePanel =
+      '<section class="panel acc-profile reveal">' +
+        '<div class="acc-user-row">' +
+          '<div class="acc-ava" aria-hidden="true">' + esc(userInitial()) + '</div>' +
+          '<div class="acc-user-copy">' +
+            '<div class="eyebrow">Il tuo account</div>' +
+            '<h2>' + esc(displayName || 'Без имени') + '</h2>' +
+            '<div class="acc-email">' + esc(user.email || '') + '</div>' +
+            '<div class="acc-badges">' + providerBadges + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="acc-stats">' +
+          '<div><strong>' + s.passedLessons + ' / ' + LESSONS.length + '</strong><span>уроков пройдено</span></div>' +
+          '<div><strong>' + s.known + ' / ' + s.totalCards + '</strong><span>слов «Знаю»</span></div>' +
+          '<div><strong>' + s.streak + '</strong><span>' + plural(s.streak, 'день серии', 'дня серии', 'дней серии') + '</span></div>' +
+          '<div><strong>' + unlockedCount + ' / ' + ACHIEVEMENTS.length + '</strong><span>достижений</span></div>' +
+        '</div>' +
+        '<a class="link-arrow" href="#/profile">Открыть профиль и прогресс →</a>' +
+      '</section>';
+
+    const syncPanel =
+      '<section class="panel acc-sync-panel reveal">' +
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Sincronizzazione</div>' +
+            '<h2>Синхронизация с облаком</h2>' +
+            '<p>Прогресс сохраняется в этом браузере сразу, а в облако отправляется через пару секунд после изменений. Без интернета всё продолжает работать — отправим, когда сеть появится.</p>' +
+          '</div>' +
+          '<span class="sync-badge sync-' + syncInfo.cls + '" data-sync-badge>' + esc(syncInfo.label) + '</span>' +
+        '</div>' +
+        '<div class="acc-sync-row">' +
+          '<span class="acc-sync-time" data-sync-time>' + esc(syncTimeLine) + '</span>' +
+          '<button class="btn btn-light btn-sm" type="button" data-sync-btn>Синхронизировать сейчас</button>' +
+        '</div>' +
+        '<div class="acc-msg acc-msg-error" data-sync-error' + (syncState.status === 'error' ? '' : ' hidden') + '>' + esc(syncState.status === 'error' ? (syncState.error || '') : '') + '</div>' +
+        '<div class="fine">При входе локальный и облачный прогресс объединяются: уроки и достижения суммируются, результаты тестов берутся лучшие, оценки карточек — самые свежие, цель и настройки — с того устройства, где их меняли последними.</div>' +
+      '</section>';
+
+    // правая колонка: имя, пароль, способы входа, сессия
+    const namePanel =
+      '<section class="panel reveal">' +
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Profilo</div>' +
+            '<h2>Имя и почта</h2>' +
+            '<p>Имя показывается в профиле и в приветствии. Почту входа изменить здесь нельзя.</p>' +
+          '</div>' +
+        '</div>' +
+        '<form id="accNameForm" class="acc-form" novalidate>' +
+          accField('accNameInput', 'Имя', 'text', displayName, 'name', ' maxlength="60" placeholder="Например, Анна"') +
+          '<div class="acc-readonly"><span>Почта для входа</span><b>' + esc(user.email || '') + '</b></div>' +
+          '<button class="btn btn-green acc-submit" type="submit">Сохранить имя</button>' +
+        '</form>' +
+      '</section>';
+
+    const passPanel =
+      '<section class="panel reveal">' +
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Sicurezza</div>' +
+            '<h2>' + (hasPass ? 'Смена пароля' : 'Задать пароль') + '</h2>' +
+            '<p>' + (hasPass
+              ? 'Для смены пароля сначала подтверди текущий пароль. Минимум 6 символов.'
+              : 'Ты входишь через Google. Задай пароль, чтобы входить в этот же аккаунт и по почте — прогресс останется общим.') + '</p>' +
+          '</div>' +
+        '</div>' +
+        (hasPass
+          ? '<form id="accPassForm" class="acc-form" novalidate>' +
+              accPassField('accCurPass', 'Текущий пароль', 'current-password') +
+              accPassField('accNewPass', 'Новый пароль', 'new-password', ' minlength="6" placeholder="Минимум 6 символов"') +
+              '<button class="btn btn-green acc-submit" type="submit">Изменить пароль</button>' +
+            '</form>'
+          : '<form id="accSetPassForm" class="acc-form" novalidate>' +
+              accPassField('accNewPass', 'Новый пароль', 'new-password', ' minlength="6" placeholder="Минимум 6 символов"') +
+              '<button class="btn btn-green acc-submit" type="submit">Задать пароль</button>' +
+            '</form>') +
+      '</section>';
+
+    const methodsPanel =
+      '<section class="panel reveal">' +
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Accesso</div>' +
+            '<h2>Способы входа</h2>' +
+            '<p>Оба способа ведут в один и тот же аккаунт с общим прогрессом.</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="acc-method">' +
+          '<div class="acc-method-ico">' + GOOGLE_SVG + '</div>' +
+          '<div><strong>Google</strong><small>' + (hasG ? 'Привязан — можно входить кнопкой «Войти через Google»' : 'Не привязан') + '</small></div>' +
+          (hasG
+            ? '<span class="acc-state ok">✓ Привязан</span>'
+            : '<button class="btn btn-light btn-sm" type="button" id="accLinkGoogleBtn">Привязать Google</button>') +
+        '</div>' +
+        '<div class="acc-method">' +
+          '<div class="acc-method-ico"><img src="img/icons/libro.svg" alt="" width="22" height="22"></div>' +
+          '<div><strong>Почта и пароль</strong><small>' + esc(user.email || '') + '</small></div>' +
+          (hasPass
+            ? '<span class="acc-state ok">✓ Подключён</span>'
+            : '<span class="acc-state muted">Пароль не задан</span>') +
+        '</div>' +
+      '</section>';
+
+    const deletePanel = accountShowDelete
+      ? '<form id="accDeleteForm" class="acc-danger-form" novalidate>' +
+          '<div class="acc-msg acc-msg-error" role="alert">Аккаунт и весь прогресс в облаке будут удалены навсегда. Отменить это действие нельзя. Прогресс в этом браузере останется.</div>' +
+          (hasPass
+            ? accPassField('accDeletePass', 'Подтверди пароль', 'current-password')
+            : '<label class="acc-check"><input type="checkbox" id="accDeleteConfirm"><span>Понимаю, что аккаунт и облачный прогресс удаляются навсегда</span></label>') +
+          '<div class="acc-danger-actions">' +
+            '<button class="btn btn-danger" type="submit">Удалить аккаунт навсегда</button>' +
+            '<button class="btn btn-light" type="button" id="accDeleteCancel">Отмена</button>' +
+          '</div>' +
+        '</form>'
+      : '';
+
+    const sessionPanel =
+      '<section class="panel reveal">' +
+        '<div class="panel-head">' +
+          '<div>' +
+            '<div class="eyebrow">Sessione</div>' +
+            '<h2>Выход и удаление аккаунта</h2>' +
+            '<p>После выхода прогресс останется в этом браузере, а облачная копия — в аккаунте.</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="acc-session-actions">' +
+          '<button class="btn btn-light" type="button" id="accSignOutBtn">Выйти из аккаунта</button>' +
+          (accountShowDelete ? '' : '<button class="btn btn-danger-ghost" type="button" id="accDeleteToggle">Удалить аккаунт…</button>') +
+        '</div>' +
+        deletePanel +
+      '</section>';
+
+    view.innerHTML =
+      '<div class="page-head reveal">' +
+        '<div>' +
+          '<div class="eyebrow">Account · облако</div>' +
+          '<h1>' + (displayName ? 'Ciao, <em>' + esc(displayName) + '</em>!' : 'Твой <em>аккаунт</em>') + '</h1>' +
+          '<p class="lead">Здесь можно изменить имя, пароль и способы входа, проверить синхронизацию, выйти из аккаунта или удалить его.</p>' +
+        '</div>' +
+        '<a class="btn btn-light btn-sm" href="#/profile">Мой прогресс →</a>' +
+      '</div>' +
+      '<div class="account-grid">' +
+        '<div class="profile-col">' + profilePanel + syncPanel + '</div>' +
+        '<div class="profile-col">' + accMsgHtml() + namePanel + passPanel + methodsPanel + sessionPanel + '</div>' +
+      '</div>' +
+      '<div class="view-foot">Прогресс хранится локально (' + esc(storageNote()) + ') и в облаке аккаунта.</div>';
+
+    // ---- обработчики ----
+    const syncBtn = view.querySelector('[data-sync-btn]');
+    if (syncBtn) syncBtn.addEventListener('click', function () {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncState('offline');
+        toast('Нет сети — синхронизируемся, когда появится интернет');
+        return;
+      }
+      syncNow();
+    });
+
+    const nameForm = view.querySelector('#accNameForm');
+    if (nameForm) nameForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const input = view.querySelector('#accNameInput');
+      const name = (input ? input.value : '').trim();
+      if (name.length > 60) {
+        accountMsg = { type: 'error', text: 'Имя слишком длинное: до 60 символов.' };
+        renderAccount();
+        return;
+      }
+      const btn = nameForm.querySelector('button[type="submit"]');
+      accBusy(btn, true, 'Сохраняем…');
+      Cloud.updateDisplayName(name).then(function (u) {
+        if (u) cloudUser = u;
+        else if (Cloud.currentUser()) cloudUser = Cloud.currentUser();
+        accountMsg = { type: 'ok', text: name ? 'Имя сохранено.' : 'Имя очищено — в профиле будет почта.' };
+        updateChrome();
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
+
+    const passForm = view.querySelector('#accPassForm');
+    if (passForm) passForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const cur = (view.querySelector('#accCurPass') || {}).value || '';
+      const next = (view.querySelector('#accNewPass') || {}).value || '';
+      if (!cur) { accountMsg = { type: 'error', text: 'Введи текущий пароль.' }; renderAccount(); return; }
+      if (next.length < 6) { accountMsg = { type: 'error', text: 'Новый пароль слишком короткий: нужно минимум 6 символов.' }; renderAccount(); return; }
+      if (next === cur) { accountMsg = { type: 'error', text: 'Новый пароль совпадает с текущим — придумай другой.' }; renderAccount(); return; }
+      const btn = passForm.querySelector('button[type="submit"]');
+      accBusy(btn, true, 'Меняем пароль…');
+      Cloud.changePassword(cur, next).then(function () {
+        accountMsg = { type: 'ok', text: 'Пароль изменён. Используй новый пароль при следующем входе.' };
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
+
+    const setPassForm = view.querySelector('#accSetPassForm');
+    if (setPassForm) setPassForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const next = (view.querySelector('#accNewPass') || {}).value || '';
+      if (next.length < 6) { accountMsg = { type: 'error', text: 'Пароль слишком короткий: нужно минимум 6 символов.' }; renderAccount(); return; }
+      const btn = setPassForm.querySelector('button[type="submit"]');
+      accBusy(btn, true, 'Сохраняем пароль…');
+      Cloud.setPassword(next).then(function (u) {
+        if (u) cloudUser = u;
+        else if (Cloud.currentUser()) cloudUser = Cloud.currentUser();
+        accountMsg = { type: 'ok', text: 'Пароль задан. Теперь можно входить и по почте, и через Google.' };
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
+
+    const linkBtn = view.querySelector('#accLinkGoogleBtn');
+    if (linkBtn) linkBtn.addEventListener('click', function () {
+      if (linkBtn.disabled) return;
+      accountMsg = null;
+      accBusy(linkBtn, true, 'Открываем Google…');
+      Cloud.linkGoogle().then(function (u) {
+        if (u) {
+          cloudUser = u;
+          accountMsg = { type: 'ok', text: 'Google привязан. Теперь можно входить через Google.' };
+        }
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(linkBtn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
+
+    const outBtn = view.querySelector('#accSignOutBtn');
+    if (outBtn) outBtn.addEventListener('click', function () {
+      accBusy(outBtn, true, 'Выходим…');
+      Cloud.signOut().then(function () {
+        accountMode = 'login';
+        accountShowDelete = false;
+        accountMsg = { type: 'ok', text: 'Ты вышел из аккаунта. Прогресс остался в этом браузере.' };
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(outBtn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
+
+    const delToggle = view.querySelector('#accDeleteToggle');
+    if (delToggle) delToggle.addEventListener('click', function () {
+      accountShowDelete = true;
+      accountMsg = null;
+      renderAccount();
+    });
+    const delCancel = view.querySelector('#accDeleteCancel');
+    if (delCancel) delCancel.addEventListener('click', function () {
+      accountShowDelete = false;
+      accountMsg = null;
+      renderAccount();
+    });
+    const delForm = view.querySelector('#accDeleteForm');
+    if (delForm) delForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const passEl = view.querySelector('#accDeletePass');
+      const confirmEl = view.querySelector('#accDeleteConfirm');
+      const password = passEl ? passEl.value : '';
+      if (passEl && !password) {
+        accountMsg = { type: 'error', text: 'Введи пароль, чтобы подтвердить удаление.' };
+        renderAccount();
+        return;
+      }
+      if (confirmEl && !confirmEl.checked) {
+        accountMsg = { type: 'error', text: 'Отметь галочку, что понимаешь: аккаунт и облачный прогресс будут удалены навсегда.' };
+        renderAccount();
+        return;
+      }
+      const btn = delForm.querySelector('button[type="submit"]');
+      accBusy(btn, true, 'Удаляем аккаунт…');
+      Cloud.deleteAccount(password).then(function () {
+        accountShowDelete = false;
+        accountMode = 'login';
+        accountMsg = { type: 'ok', text: 'Аккаунт и облачный прогресс удалены. Прогресс в этом браузере остался — можно учиться дальше без аккаунта.' };
+        if (currentRoute.name === 'account') renderAccount();
+      }).catch(function (err) {
+        accBusy(btn, false);
+        accountMsg = { type: 'error', text: Cloud.errorMessage(err) };
+        renderAccount();
+      });
+    });
   }
 
   // ======================================================
@@ -2346,6 +3172,7 @@
       const n = parseInt(gbtn.getAttribute('data-goal'), 10);
       if (n >= 1 && n <= 200) {
         state.profile.goal = n;
+        state.profile.updatedAt = Date.now();
         const p = state.profile, k = todayKey();
         let goalJustMet = false;
         if ((p.days[k] || 0) >= n && !p.goalDays[k]) { p.goalDays[k] = true; goalJustMet = true; }
@@ -2366,6 +3193,7 @@
       const key = prefBtn.getAttribute('data-pref');
       if (key && Object.prototype.hasOwnProperty.call(state.profile.prefs, key)) {
         state.profile.prefs[key] = !state.profile.prefs[key];
+        state.profile.updatedAt = Date.now();
         if (key === 'shuffle') {
           cardsShuffled = state.profile.prefs.shuffle;
           cardsOrder = cardsShuffled ? shuffleArray(allCards().map(function (c) { return c.id; })) : null;
@@ -2431,14 +3259,34 @@
     });
     const resetBtn = document.getElementById('resetProgressBtn');
     if (resetBtn) resetBtn.addEventListener('click', function () {
-      if (!window.confirm('Сбросить весь прогресс: результаты тестов и упражнений, карточки, цель дня, серию и достижения?')) return;
+      const signedIn = !!(cloudReady && cloudUser);
+      const msg = signedIn
+        ? 'Сбросить весь прогресс? Он будет очищен и в этом браузере, и в облаке аккаунта. Если на другом устройстве остался старый прогресс, он может вернуться при следующей синхронизации.'
+        : 'Сбросить весь прогресс: результаты тестов и упражнений, карточки, цель дня, серию и достижения?';
+      if (!window.confirm(msg)) return;
+      // при входе в аккаунт облако перезаписывается пустым состоянием без слияния
+      cloudResetPending = signedIn;
       state = freshState();
       saveState();
-      cardsFilter = 'all'; cardsFlipped = false; cardsListMode = false; cardsShuffled = false; cardsOrder = null; resetCardsPass();
+      if (signedIn) scheduleCloudSync(0);
+      cardsFilter = 'all'; cardsFlipped = false; cardsListMode = false;
+      cardsShuffled = !!state.profile.prefs.shuffle; cardsOrder = null; resetCardsPass();
       updateSidebar(currentRoute);
       handleRoute();
-      toast('Прогресс сброшен');
+      toast(signedIn ? 'Прогресс сброшен в браузере и в облаке' : 'Прогресс сброшен');
     });
+
+    // Облако: досинхронизация при появлении сети и при возврате на вкладку.
+    window.addEventListener('online', function () {
+      if (cloudReady && cloudUser) syncNow();
+    });
+    window.addEventListener('offline', function () {
+      if (cloudReady && cloudUser && syncState.status !== 'saving') setSyncState('offline');
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') maybePullCloud();
+    });
+    window.addEventListener('focus', maybePullCloud);
 
     window.addEventListener('hashchange', handleRoute);
     window.addEventListener('keydown', handleKey);
@@ -2456,6 +3304,10 @@
     } else if (mode === 'memory') {
       setTimeout(function () { toast('Браузер запрещает сохранение — прогресс останется только до закрытия вкладки'); }, 600);
     }
+
+    // Firebase грузится лениво: если в браузере уже есть сохранённый вход —
+    // поднимаем SDK сразу, чтобы прогресс синхронизировался без захода в «Аккаунт».
+    if (cloudAvailable() && Cloud.hasPersistedSession()) ensureCloud();
   }
 
   init();

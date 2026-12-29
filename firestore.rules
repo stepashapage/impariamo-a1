@@ -1,0 +1,35 @@
+rules_version = '2';
+
+// Правила Cloud Firestore для Impariamo! (проект impariamo-a1).
+// Прогресс каждого пользователя лежит в одном документе users/{uid}:
+//   json      — строка JSON с состоянием курса (уроки, карточки, профиль);
+//   updatedAt — серверная метка времени последней записи;
+//   v         — версия формата (сейчас 1).
+// Читать и менять документ может только его владелец; всё остальное запрещено.
+// Как опубликовать: Firebase Console → Firestore Database → Rules → вставить этот файл → Publish
+// (или `firebase deploy --only firestore:rules`).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['json', 'updatedAt', 'v'])
+        && request.resource.data.keys().hasAll(['json', 'updatedAt', 'v'])
+        && request.resource.data.json is string
+        && request.resource.data.json.size() > 0
+        && request.resource.data.json.size() <= 200000
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.v == 1;
+
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Всё, что не относится к users/{uid}, закрыто для клиентов.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
