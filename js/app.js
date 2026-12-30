@@ -605,10 +605,14 @@
   }
 
   // ---------- Аватар и подпись пользователя ----------
+  // Почта из аккаунта (у Google-входа она может лежать только в providerData).
+  function accountEmail() {
+    return cloudUser ? Cloud.userEmail(cloudUser) : '';
+  }
   function userInitial() {
     if (!cloudUser) return 'Я';
     const name = (cloudUser.displayName || '').trim();
-    const src = name || cloudUser.email || '';
+    const src = name || accountEmail();
     return src ? src.charAt(0).toUpperCase() : 'A';
   }
   function userDisplayName() {
@@ -620,8 +624,8 @@
     if (top) {
       top.textContent = userInitial();
       top.classList.toggle('signed-in', !!cloudUser);
-      top.setAttribute('aria-label', cloudUser ? 'Аккаунт: ' + (cloudUser.email || '') : 'Аккаунт');
-      top.setAttribute('title', cloudUser ? (cloudUser.displayName || cloudUser.email || 'Аккаунт') : 'Войти в аккаунт');
+      top.setAttribute('aria-label', cloudUser ? 'Аккаунт: ' + accountEmail() : 'Аккаунт');
+      top.setAttribute('title', cloudUser ? (cloudUser.displayName || accountEmail() || 'Аккаунт') : 'Войти в аккаунт');
     }
   }
 
@@ -2369,7 +2373,7 @@
             '<span class="au-ava">' + esc(userInitial()) + '</span>' +
             '<div>' +
               '<b>' + esc((cloudUser.displayName || '').trim() || 'Аккаунт Impariamo!') + '</b>' +
-              '<small>' + esc(cloudUser.email || '') + '</small>' +
+              '<small>' + esc(accountEmail()) + '</small>' +
             '</div>' +
             '<span class="sync-badge sync-' + syncInfo.cls + '" data-sync-badge>' + esc(syncInfo.label) + '</span>' +
           '</div>' +
@@ -2791,7 +2795,7 @@
           '<div class="acc-user-copy">' +
             '<div class="eyebrow">Il tuo account</div>' +
             '<h2>' + esc(displayName || 'Без имени') + '</h2>' +
-            '<div class="acc-email">' + esc(user.email || '') + '</div>' +
+            '<div class="acc-email">' + esc(accountEmail()) + '</div>' +
             '<div class="acc-badges">' + providerBadges + '</div>' +
           '</div>' +
         '</div>' +
@@ -2834,7 +2838,7 @@
         '</div>' +
         '<form id="accNameForm" class="acc-form" novalidate>' +
           accField('accNameInput', 'Имя', 'text', displayName, 'name', ' maxlength="60" placeholder="Например, Анна"') +
-          '<div class="acc-readonly"><span>Почта для входа</span><b>' + esc(user.email || '') + '</b></div>' +
+          '<div class="acc-readonly"><span>Почта для входа</span><b>' + esc(accountEmail()) + '</b></div>' +
           '<button class="btn btn-green acc-submit" type="submit">Сохранить имя</button>' +
         '</form>' +
       '</section>';
@@ -2880,7 +2884,7 @@
         '</div>' +
         '<div class="acc-method">' +
           '<div class="acc-method-ico"><img src="img/icons/libro.svg" alt="" width="22" height="22"></div>' +
-          '<div><strong>Почта и пароль</strong><small>' + esc(user.email || '') + '</small></div>' +
+          '<div><strong>Почта и пароль</strong><small>' + esc(accountEmail()) + '</small></div>' +
           (hasPass
             ? '<span class="acc-state ok">✓ Подключён</span>'
             : '<span class="acc-state muted">Пароль не задан</span>') +

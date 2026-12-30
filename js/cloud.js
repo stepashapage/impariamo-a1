@@ -142,6 +142,18 @@
     for (let i = 0; i < list.length; i++) if (list[i].providerId === 'google.com') return true;
     return false;
   }
+  // Почта пользователя: у аккаунтов, созданных через Google, Firebase может
+  // не заполнять user.email (особенно при защите от перечисления почты), но
+  // адрес есть в providerData. Берём его как запасной вариант.
+  function userEmail(user) {
+    if (!user) return '';
+    if (user.email) return user.email;
+    const list = user.providerData || [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].email) return list[i].email;
+    }
+    return '';
+  }
   function isRedirectFallback(err) {
     const code = err && err.code;
     return code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment';
@@ -218,8 +230,9 @@
   async function changePassword(current, next) {
     requireSdk();
     const user = sdk.auth.currentUser;
-    if (!user || !user.email) throw new Error('auth/no-user');
-    const cred = sdk.EmailAuthProvider.credential(user.email, current);
+    const email = userEmail(user);
+    if (!user || !email) throw new Error('auth/no-user');
+    const cred = sdk.EmailAuthProvider.credential(email, current);
     await user.reauthenticateWithCredential(cred);
     await user.updatePassword(next);
     return sdk.auth.currentUser || user;
@@ -229,8 +242,9 @@
   async function setPassword(next) {
     requireSdk();
     const user = sdk.auth.currentUser;
-    if (!user || !user.email) throw new Error('auth/no-user');
-    const cred = sdk.EmailAuthProvider.credential(user.email, next);
+    const email = userEmail(user);
+    if (!user || !email) throw new Error('auth/no-user');
+    const cred = sdk.EmailAuthProvider.credential(email, next);
     const res = await user.linkWithCredential(cred);
     return res.user;
   }
@@ -261,7 +275,9 @@
     if (!user) throw new Error('auth/no-user');
     if (hasPassword(user)) {
       if (!password) throw new Error('auth/missing-password');
-      const cred = sdk.EmailAuthProvider.credential(user.email, password);
+      const email = userEmail(user);
+      if (!email) throw new Error('auth/no-user');
+      const cred = sdk.EmailAuthProvider.credential(email, password);
       await user.reauthenticateWithCredential(cred);
     } else if (hasGoogle(user)) {
       try {
@@ -524,6 +540,7 @@
     currentUser: currentUser,
     hasPassword: hasPassword,
     hasGoogle: hasGoogle,
+    userEmail: userEmail,
     signUp: signUp,
     signIn: signIn,
     signInGoogle: signInGoogle,
