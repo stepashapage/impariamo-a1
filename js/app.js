@@ -404,7 +404,7 @@
     if (cloudReady) return Promise.resolve(true);
     if (cloudLoading) return cloudLoading;
     cloudLoadError = false;
-    cloudLoading = Cloud.init(onCloudAuth, onCloudRedirectError).then(function () {
+    cloudLoading = Cloud.init(onCloudAuth, onCloudRedirectError, onCloudRedirectResult).then(function () {
       cloudLoading = null;
       cloudReady = true;
       if (cloudUser) {
@@ -425,6 +425,19 @@
     if (!text) return;
     accountMsg = { type: 'error', text: text };
     toast(text);
+  }
+
+  // Успешный возврат после входа или привязки Google через перенаправление.
+  function onCloudRedirectResult(res) {
+    if (!res || !res.user) return;
+    cloudUser = res.user;
+    if (res.operationType === 'link') {
+      accountMsg = { type: 'ok', text: 'Google привязан. Теперь можно входить через Google.' };
+      toast('Google привязан к аккаунту');
+    }
+    if (currentRoute.name === 'account') renderAccount();
+    else if (currentRoute.name === 'profile') renderProfile();
+    updateChrome();
   }
 
   function onCloudAuth(user) {
@@ -3307,7 +3320,7 @@
 
     // Firebase грузится лениво: если в браузере уже есть сохранённый вход —
     // поднимаем SDK сразу, чтобы прогресс синхронизировался без захода в «Аккаунт».
-    if (cloudAvailable() && Cloud.hasPersistedSession()) ensureCloud();
+    if (cloudAvailable() && (Cloud.hasPersistedSession() || Cloud.hasPendingRedirect())) ensureCloud();
   }
 
   init();

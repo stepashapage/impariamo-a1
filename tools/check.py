@@ -242,6 +242,15 @@ if "projectId: 'impariamo-a1'" in fb_cfg and "apiKey: 'AIza" in fb_cfg and "appI
     ok("js/firebase-config.js: публичный конфиг проекта impariamo-a1 на месте")
 else:
     fail("js/firebase-config.js: не найден ожидаемый публичный конфиг impariamo-a1")
+if "authDomain: 'impariamo-a1.vercel.app'" in fb_cfg:
+    ok("js/firebase-config.js: authDomain — собственный домен сайта (вход через Google без сторонних iframe)")
+else:
+    fail("js/firebase-config.js: authDomain должен совпадать с доменом сайта impariamo-a1.vercel.app")
+vercel_cfg = read("vercel.json")
+if '"/__/auth/:path*"' in vercel_cfg and "https://impariamo-a1.firebaseapp.com/__/auth/:path*" in vercel_cfg:
+    ok("vercel.json: /__/auth/* проксируется на Firebase (Google-вход работает при разделении хранилища)")
+else:
+    fail("vercel.json: нет проксирования /__/auth/* на impariamo-a1.firebaseapp.com")
 SECRET_MARKERS = ["private_key", "BEGIN PRIVATE KEY", "serviceAccount", "client_secret", "refresh_token"]
 leaked = [m for m in SECRET_MARKERS if m in fb_cfg]
 if leaked:

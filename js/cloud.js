@@ -27,6 +27,7 @@
   let sdk = null;             // { auth, db, FieldValue, GoogleAuthProvider, EmailAuthProvider }
   let onAuthCb = null;
   let onErrorCb = null;
+  let onRedirectCb = null;
 
   // ---------- окружение ----------
   function config() {
@@ -50,6 +51,18 @@
     } catch (e) { /* хранилище недоступно */ }
     return false;
   }
+  // Метка незавершённого входа через перенаправление (ставит Firebase SDK
+  // перед уходом на страницу Google). Нужна, чтобы обработать возврат даже
+  // без сохранённой сессии и не на странице «Аккаунт».
+  function hasPendingRedirect() {
+    try {
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && k.indexOf('firebase:pendingRedirect:') === 0) return true;
+      }
+    } catch (e) { /* хранилище недоступно */ }
+    return false;
+  }
 
   // ---------- ленивая загрузка SDK ----------
   function loadScript(src) {
@@ -63,9 +76,10 @@
     });
   }
 
-  function init(onAuth, onError) {
+  function init(onAuth, onError, onRedirect) {
     if (onAuth) onAuthCb = onAuth;
     if (onError) onErrorCb = onError;
+    if (onRedirect) onRedirectCb = onRedirect;
     if (initPromise) return initPromise;
     initPromise = (async function () {
       if (!available()) throw new Error('unavailable');
@@ -97,10 +111,17 @@
       });
 
       // Возврат после входа/привязки Google через redirect (если попап был заблокирован).
+      let redirectResult = null;
       try {
-        await auth.getRedirectResult();
+        redirectResult = await auth.getRedirectResult();
       } catch (err) {
         if (onErrorCb) onErrorCb(err);
+      }
+      if (redirectResult && redirectResult.user) {
+        // При привязке Google uid не меняется, поэтому onAuthStateChanged может
+        // не сработать: передаём результат приложению явно.
+        if (onAuthCb) onAuthCb(sdk.auth.currentUser || redirectResult.user);
+        if (onRedirectCb) onRedirectCb(redirectResult);
       }
       ready = true;
       return true;
@@ -495,6 +516,7 @@
     init: init,
     isReady: function () { return ready; },
     hasPersistedSession: hasPersistedSession,
+    hasPendingRedirect: hasPendingRedirect,
     currentUser: currentUser,
     hasPassword: hasPassword,
     hasGoogle: hasGoogle,
