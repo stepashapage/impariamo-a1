@@ -281,6 +281,10 @@ if "firebase-app-compat.js" in cloud_js and "firebase-auth-compat.js" in cloud_j
     ok("js/cloud.js: перечислены локальные файлы SDK")
 else:
     fail("js/cloud.js: не найдены ссылки на локальные файлы SDK")
+if "addScope('email')" in cloud_js:
+    ok("js/cloud.js: Google-провайдер запрашивает почту (scope email)")
+else:
+    fail("js/cloud.js: Google-провайдер не запрашивает scope email — у Google-аккаунтов не будет почты")
 
 rules = read("firestore.rules")
 rules_compact = re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", rules))

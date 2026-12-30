@@ -148,6 +148,10 @@
   }
   function googleProvider() {
     const provider = new sdk.GoogleAuthProvider();
+    // В этой сборке SDK Google-провайдер по умолчанию просит только профиль,
+    // без почты — без scope email у аккаунта не будет адреса (и он не попадёт
+    // в профиль и письма). Поэтому явно запрашиваем email.
+    provider.addScope('email');
     provider.setCustomParameters({ prompt: 'select_account' });
     return provider;
   }
